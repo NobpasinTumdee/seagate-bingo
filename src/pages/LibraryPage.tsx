@@ -1,6 +1,10 @@
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SetCodeBadge } from '../components/SetCode';
+import { RestartDialog } from '../components/series/RestartDialog';
+import { SeriesHistory } from '../components/series/SeriesHistory';
+import { WinnersExportButton } from '../components/series/WinnersExport';
+import type { GameRecord } from '../core/game';
 import { Modal, TopNav, useConfirm } from '../components/ui';
 import { t } from '../i18n/th';
 import { commitImport, prepareImport, type ImportPreview } from '../state/backupFile';
@@ -35,6 +39,8 @@ function ImportDialog({ p, onClose, onDone }: { p: ImportPreview; onClose: () =>
           <tr><th>{c.draws}</th><td>{g.draws.length}</td>{p.conflict && <td>{p.conflict.draws}</td>}</tr>
           <tr><th>{c.winners}</th><td>{g.winners.length}</td>{p.conflict && <td>{p.conflict.winners}</td>}</tr>
           <tr><th>{c.round}</th><td>{g.config.rounds[g.currentRound]?.name ?? '-'}</td>{p.conflict && <td />}</tr>
+          {g.series && <tr><th>{c.series}</th><td>{t.control.gameOfSeries(g.series.index + 1, g.series.planned)}</td>{p.conflict && <td />}</tr>}
+          {(g.exclusions?.length ?? 0) > 0 && <tr><th>{t.control.exclusions}</th><td>{g.exclusions!.length}</td>{p.conflict && <td />}</tr>}
           <tr><th>{c.backupVersion}</th><td>{p.backupVersion}</td>{p.conflict && <td />}</tr>
         </tbody>
       </table>
@@ -63,6 +69,8 @@ export function LibraryPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [restart, setRestart] = useState<GameRecord | null>(null);
+  const [history, setHistory] = useState<GameRecord | null>(null);
   const active = getActiveId();
 
   const openGame = (id: string, status: string) => {
@@ -111,6 +119,12 @@ export function LibraryPage() {
                     {t.library.created} {fmtDate(g.createdAt)} · {t.library.size} {g.size}×{g.size} · {g.cardCount} {t.common.cards}
                   </div>
                   {g.setCode && <div className="small"><SetCodeBadge code={g.setCode} verified={g.verified} small /></div>}
+                  {(g.seriesGame || (g.eligible !== undefined && g.eligible < g.cardCount)) && (
+                    <div className="small">
+                      {g.seriesGame && <span className="series-badge">{t.library.seriesProgress(g.seriesGame, g.seriesPlanned ?? g.seriesGame, g.winnersSoFar ?? 0)}</span>}{' '}
+                      {g.eligible !== undefined && <span className="dim">{t.control.eligible(g.eligible, g.cardCount)}</span>}
+                    </div>
+                  )}
                   {g.backupPending && (
                     <div className="small warn-text" onClick={(e) => e.stopPropagation()}>
                       {t.cardSet.backupPending}{' '}
@@ -123,8 +137,12 @@ export function LibraryPage() {
                 <div className="row gap-s">
                   <button className="btn btn-primary" onClick={() => openGame(g.id, g.status)}>{t.common.open}</button>
                   {g.setCode && (g.status === 'playing' || g.status === 'finished') && (
-                    <button className="btn" onClick={() => confirm.ask(t.cardSet.confirmRestart(g.name, g.setCode!), () => { dispatchTo(g.id, { type: 'RESTART_SAME_CARDS' }); setMsg(t.cardSet.restarted + ': ' + g.name); })}>↻ {t.cardSet.restart}</button>
+                    <button className="btn" onClick={() => setRestart(loadGame(g.id))}>↻ {t.cardSet.restart}</button>
                   )}
+                  {g.seriesGame && g.seriesGame > 1 && (
+                    <button className="btn" onClick={() => setHistory(loadGame(g.id))}>{t.library.viewGames}</button>
+                  )}
+                  {g.setCode && (g.winnersSoFar ?? 0) > 0 && <LibraryWinnersExport id={g.id} />}
                   <button className="btn" onClick={() => { duplicateGame(g.id); nav('/setup'); }}>{t.library.duplicate}</button>
                   <button className="btn btn-danger" onClick={() => confirm.ask(t.library.confirmDelete(g.name), () => deleteGame(g.id))}>
                     {t.common.delete}
@@ -135,8 +153,28 @@ export function LibraryPage() {
           </div>
         )}
       </main>
+      {restart?.frozen && (
+        <RestartDialog
+          name={restart.label || restart.config.eventName}
+          code={restart.frozen.setCode}
+          series={!!restart.series}
+          onClose={() => setRestart(null)}
+          onConfirm={(carry) => { dispatchTo(restart.id, { type: 'RESTART_SAME_CARDS', carryWinners: carry }); setMsg(t.cardSet.restarted + ': ' + (restart.label || restart.config.eventName)); setRestart(null); }}
+        />
+      )}
+      {history && (
+        <Modal open onClose={() => setHistory(null)} title={`${t.library.viewGames} — ${history.label || history.config.eventName}`} wide>
+          <SeriesHistory game={history} only="finished" />
+        </Modal>
+      )}
       {preview && <ImportDialog p={preview} onClose={() => setPreview(null)} onDone={(m) => { setPreview(null); setMsg(m); }} />}
       {confirm.node}
     </div>
   );
+}
+
+/** winners export for a Library row (needs the full record) */
+function LibraryWinnersExport({ id }: { id: string }) {
+  const g = loadGame(id);
+  return g ? <WinnersExportButton game={g} className="btn" label={t.library.exportWinners} /> : null;
 }

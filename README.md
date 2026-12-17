@@ -42,7 +42,7 @@ When the host presses **Generate cards**, the app freezes the whole card set:
   - `2`: used by new games. Cells come from the same algorithm, which is integer-only and was proven deterministic. The check code is derived from the set code, the card number and the card's content.
   - Golden tests in `src/core/frozen.test.ts` pin the output of both versions. Never edit those expected values: a failure means already-printed cards would no longer match.
 
-**Backup file (version 2)** contains the game (config, seed, attempt map, draws, winners, rounds, log, `schemaVersion`), the generator version, the set code, the card snapshot (base64), and every image (base64, keyed by its SHA-256).
+**Backup file (version 3)** contains the game (config, seed, attempt map, draws, winners, rounds, log, `schemaVersion`), the generator version, the set code, the card snapshot (base64), and every image (base64, keyed by its SHA-256). Version 3 adds the series (archived games with their draws, batches, winners and forfeits), forfeits, exclusions, batch ids and the new settings (`batchSize`, `drawAnim`). None of these touch the snapshot or the set code. v1 and v2 files still import: missing fields are filled in by `migrateGame` (no series, no exclusions, batch size 1, HDD animation), so they play as single games exactly as before.
 
 **Import** (Library → นำเข้าไฟล์สำรอง) works like this:
 1. A preview opens first: name, size, card count, set code, balls drawn and current round.
@@ -64,12 +64,28 @@ When the host presses **Generate cards**, the app freezes the whole card set:
 
 **Play again with the same cards** (เล่นใหม่ด้วยใบชุดเดิม, in the Library and on Control after the game ends) clears the draws, winners and reveal state after a confirmation. It keeps the snapshot, the set code and the check codes, so the paper cards stay valid.
 
+## Series mode, forfeits, exclusions and multi-draw
+
+**Room mode** (Setup → รูปแบบห้อง): *เกมเดียว* (single game, the old behaviour) or *หลายเกม (ซีรีส์)* with a planned number of games (default 3, 1–10). You can switch until the first ball is drawn. Typical use: one printed set of 200 cards played as 3 games, where a card that has won can never win again.
+
+- **Card status**: every card is `eligible`, `won` (in an earlier game of the series), `forfeited` or `excluded`. Winner detection, near-miss counts, the estimator and the winners panel only use cards that can still win. The card checker shows the reason, e.g. "⛔ ได้รางวัลแล้วในเกมที่ 1 (รอบที่ 2)". Control shows "ใบที่ลุ้นรางวัลได้ 180 / 200".
+- **Ending a game**: a series game finishes by itself once every round's quota is filled (undoing that last batch, or a forfeit that frees a slot, reopens it), or when the host presses **จบเกมนี้**. Single games never finish by themselves (unchanged). The TV only says "game over" once every winner has been revealed.
+- **เกมถัดไป (Next game)**: shows a summary and asks to confirm. It then archives the game, clears the board, and blocks that game's winners (and series-scope forfeits) from later games. The new game copies the previous game's rounds; edit them with **แก้ไขรอบของเกมนี้** before the first ball. The TV shows "เกมที่ 2 / 3" plus a transition screen with an editable message. **↶ ย้อนกลับไปเกมที่ n** is offered until the first ball of the new game. After the last planned game, **+ เพิ่มเกม** adds another (with a confirmation). Undo never crosses a game boundary. **ผู้ชนะทุกเกม** in Control lists all games; the TV hall shows only the current game. In the Library a series is one item with its progress, and finished games open read-only.
+- **Forfeit (สละสิทธิ์)**: a button on every winner, before or after reveal. Pick a reason, choose whether the TV shows it (default: on if the card was already revealed), and in a series optionally exclude the card from later games too. A forfeit does not count toward the quota, so cards that already complete the round become winners at once. The card cannot win again in the same game. A hidden forfeit never reaches the TV, and if the card was already revealed it quietly disappears from the hall; a shown one gets an overlay "ใบที่ #0123 สละสิทธิ์" and a struck-through hall tag. **ยกเลิกการสละสิทธิ์** is offered until the next draw; undoing a draw also undoes forfeits caused by it.
+- **Winners export** (Control end-of-game panel, toolbar, or Library): CSV (UTF-8 with BOM, opens in Excel) or JSON (same data plus set code, game id and a `sha256:` checksum). File names contain the event name, set code and game number.
+- **Exclusions (ใบที่ตัดออก)**, editable before the first ball of a game:
+  - **นำเข้ารายการใบที่ตัดออก**: load a winners JSON. A different set code or a bad checksum is refused, and a preview is shown first. Winners and series-scope forfeits are excluded; game-only forfeits are not. Duplicates merge.
+  - Manual list such as `12, 45, 100-105` with a reason. Each one can be removed again, and every change goes into the action log.
+  - **เล่นใหม่ด้วยใบชุดเดิม** has **ตัดใบที่ได้รางวัลแล้วออก** (on by default), which carries winners over as exclusions. A series restarts from game 1.
+- **Multi-draw**: the **สุ่มครั้งละ [1] ลูก** stepper (1–10, saved per game). `Space` draws one batch with `crypto.getRandomValues`, clamped to the balls left. The batch is committed at once and winners are evaluated after the whole batch, so ties are simultaneous. Undo removes the whole batch, and its confirmation lists the balls. Draws stay a flat list, with a parallel `drawBatches` id per draw.
+- **Draw animation** (toolbar select): **ฮาร์ดดิสก์** (default) is a cover-off 3.5" drive: spin-up, arm seeks across lit tracks, data readout, then the ball, about 3 s plus 0.8 s per extra ball (max 8 s), scaled by the speed setting. **แบบเดิม** is the original ball animation. The state is committed before any animation, so reloading the TV jumps to the final state. `prefers-reduced-motion` gets a short fade. Sound: Web Audio spin-up and seek clicks, then the usual ding. Seagate uses a steel platter; Black & Gold uses a gold one.
+
 ## Keyboard shortcuts (Control)
 
 | Key | Action |
 |---|---|
-| `Space` | Draw a ball |
-| `Ctrl+Z` | Undo the last draw (asks to confirm; also removes winners caused by that ball) |
+| `Space` | Draw a ball (or one batch, see *สุ่มครั้งละ*) |
+| `Ctrl+Z` | Undo the last draw or batch (asks to confirm; also removes winners and forfeits caused by it) |
 | `P` | Pause / resume ("พักสักครู่" on the TV) |
 | `N` | Next round |
 | `R` | Reveal pending winners on the TV |
@@ -104,11 +120,13 @@ When the host presses **Generate cards**, the app freezes the whole card set:
 ```
 src/core/      pure logic + tests: rng (cyrb128→sfc32), cards (v1 generator, frozen), frozen (snapshot, set code,
                check codes), bytes (base64, SHA-256), patterns, winners (Engine), game (reducer), estimate,
-               verify (card checker), backup, symbols
+               verify (card checker), backup, symbols, eligibility (card status), host (draw/forfeit actions),
+               winnersExport (CSV/JSON winners files)
 src/state/     gameStore (reducer + localStorage), cardSet (frozen snapshot: generate / migrate / load),
                snapshotDb + images (IndexedDB), backupFile (export / import), symbolSets, sync, publicState, engine
 src/pages/     LibraryPage, SetupPage, PrintPage, ControlPage, DisplayPage
-src/components/ CardView, Ball, SymbolView, Estimator, SymbolSetEditor, stage/ (TV stage, audio)
+src/components/ CardView, Ball, SymbolView, Estimator, SymbolSetEditor, stage/ (TV stage, HDD drive, draw timeline,
+               audio), series/ (room mode, forfeit, restart, exports, exclusions, rounds editor, history)
 src/print/     layouts, pdfExport (jsPDF vector + embedded Thai font)
 src/themes/    seagate, blackGold
 src/workers/   estimate.worker.ts
@@ -146,5 +164,7 @@ Fonts are bundled from Google Fonts' OFL repository: Sarabun, Kanit and Trirong 
 - [ ] Card checker: a real winning card → ✅; a wrong code → ❌; a card that won an earlier round → ⚠️.
 - [ ] Undo after a winning draw: the winner disappears.
 - [ ] Play a **full 3-round game** (line → X → full card) including reveals.
+- [ ] Series: 3 games on 200 cards with batch size 3. One forfeit shown, one hidden. No card wins twice. "เกมที่ n / 3" and the transition appear on the TV.
+- [ ] Export winners as CSV (open in Excel: Thai is readable) and JSON. Restart with the same cards (untick carry-over), import that JSON as exclusions, and check the eligible count.
 - [ ] Export a backup, import it on another browser/machine: the **set code** in the preview must match the printed pages, and cards #0001, #0500 and #1000 in the card checker must match the paper cards. The game continues where it was.
 - [ ] Test sound/voice on the venue's speakers, and check readability of the TV from the back of the room.

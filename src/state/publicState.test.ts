@@ -134,3 +134,119 @@ describe('public state never leaks unrevealed winners', () => {
     expect(stored.rulesOpen).toBe(false);
   });
 });
+
+describe('public state never leaks: series, batches, exclusions and forfeits', () => {
+  it('holds over a 3-game series with batches; hidden forfeits never reach the TV, shown ones do', async () => {
+    const { Host } = await import('../test/play');
+    const h = new Host({ seed: 'leak-series', cardCount: 400, series: 3 });
+    h.act({ type: 'SET_EXCLUSIONS', add: [1, 2, 3, 50].map((cardNo) => ({ cardNo, source: 'manual' as const, reason: 'x', time: 0 })), remove: [] });
+    const rng = seededRng('leak-host');
+    let live: LiveState = { reveal: null, showCard: null, rulesOpen: false };
+    let checks = 0;
+    let hiddenForfeits = 0;
+    let shownForfeits = 0;
+    /** hidden forfeits of the current game whose card was never revealed: never visible at any moment */
+    let neverShown = new Set<number>();
+    /** hidden forfeits of the current game (revealed before or not): gone from the TV after the forfeit */
+    let hiddenNow = new Set<number>();
+    const codeOf = (no: number) => cardCode(h.g, h.engine.cardByNo(no)!);
+
+    const check = (where: string) => {
+      const g = h.g;
+      const pend = g.winners.filter((w) => !w.revealed);
+      const evilCards = [...g.winners.map((w) => w.cardNo), ...(g.forfeits ?? []).map((f) => f.cardNo)];
+      const evil: LiveState = {
+        reveal: evilCards.length ? { seq: 1, round: g.currentRound, roundName: 'x', prize: 'y', cards: evilCards.map((no) => card(h.engine, g, no, g.currentRound)) } : null,
+        showCard: evilCards.length ? { seq: 2, card: card(h.engine, g, evilCards[evilCards.length - 1], g.currentRound), status: 'win', ok: true } : null,
+        rulesOpen: false,
+        forfeit: (g.forfeits ?? []).length ? { seq: 3, cardNo: g.forfeits![g.forfeits!.length - 1].cardNo, roundName: 'r' } : null,
+        transition: { seq: 4, game: 2, planned: 3, message: 'm' },
+      };
+      for (const [lv, tag] of [[live, ''], [evil, ' (evil live)']] as const) {
+        const ps = buildPublicState(g, h.engine, lv);
+        const json = JSON.stringify(ps);
+        for (const w of g.winners) expect(json, `${where}${tag}: code of #${w.cardNo}`).not.toContain(codeOf(w.cardNo));
+        for (const w of pend) {
+          expect(json, `${where}${tag}: pending #${w.cardNo}`).not.toContain(formatCardNo(w.cardNo));
+          expect(ps.hall.some((x) => x.cards.includes(w.cardNo) && x.round === w.round), `${where}${tag}: pending in hall`).toBe(false);
+        }
+        for (const no of [...neverShown, ...hiddenNow]) expect(json, `${where}${tag}: hidden forfeit #${no}`).not.toContain(formatCardNo(no));
+        for (const no of [...neverShown, ...hiddenNow]) {
+          expect(ps.hall.some((x) => x.cards.includes(no) || x.forfeited?.includes(no))).toBe(false);
+          expect(ps.forfeit?.cardNo).not.toBe(no);
+          expect(ps.showCard?.card.no).not.toBe(no);
+          expect(ps.reveal?.cards.some((c) => c.no === no) ?? false).toBe(false);
+        }
+        // a game that ended by itself is not announced while winners are still hidden
+        if (pend.length && g.finishedBy === 'quota') expect(ps.finished).toBe(false);
+        checks++;
+      }
+    };
+
+    for (let game = 1; game <= 3; game++) {
+      h.act({ type: 'SET_SETTINGS', patch: { batchSize: game } });
+      neverShown = new Set();
+      hiddenNow = new Set();
+      h.playGame(game, (x) => {
+        if (rng() < 0.5) live = { ...live, reveal: null };
+        check(`game ${game} draw ${x.g.draws.length}`);
+        const pending = x.g.winners.filter((w) => w.round === x.g.currentRound && !w.revealed);
+        for (const w of pending) {
+          const roll = rng();
+          if (roll < 0.25) {
+            // hidden forfeit before reveal
+            x.forfeit(w, 'ไม่อยู่ในงาน', false, rng() < 0.5 ? 'series' : 'game');
+            neverShown.add(w.cardNo);
+            hiddenForfeits++;
+            check(`hidden forfeit #${w.cardNo}`);
+          } else if (roll < 0.45) {
+            x.act({ type: 'REVEAL', round: w.round, cardNos: [w.cardNo] });
+            live = { ...live, reveal: { seq: x.g.draws.length, round: w.round, roundName: 'r', prize: 'p', cards: [card(x.engine, x.g, w.cardNo, w.round)] } };
+            check(`revealed #${w.cardNo}`);
+            if (rng() < 0.5) {
+              // revealed, then a hidden forfeit: silently disappears from the hall
+              x.forfeit(x.g.winners.find((y) => y.cardNo === w.cardNo && y.round === w.round)!, '', false, 'game');
+              hiddenNow.add(w.cardNo);
+              hiddenForfeits++;
+              live = { ...live, reveal: null };
+              check(`revealed then hidden forfeit #${w.cardNo}`);
+            }
+          } else if (roll < 0.6) {
+            // shown forfeit: the TV gets the overlay and the hall keeps it with a tag
+            x.forfeit(w, 'สละให้ผู้อื่น', true, 'game');
+            live = { ...live, forfeit: { seq: Date.now(), cardNo: w.cardNo, roundName: 'r' } };
+            const ps = buildPublicState(x.g, x.engine, live);
+            expect(ps.forfeit?.cardNo).toBe(w.cardNo);
+            expect(ps.hall.find((hh) => hh.round === w.round)?.forfeited).toContain(w.cardNo);
+            shownForfeits++;
+            check(`shown forfeit #${w.cardNo}`);
+          }
+        }
+      });
+      x_reveal(h);
+      check(`game ${game} end`);
+      if (game < 3) {
+        h.act({ type: 'NEXT_GAME' });
+        live = { reveal: null, showCard: null, rulesOpen: false, transition: { seq: game, game: game + 1, planned: 3, message: 'เริ่มเกมใหม่' } };
+        const ps = buildPublicState(h.g, h.engine, live);
+        expect(ps.series).toEqual({ game: game + 1, planned: 3 });
+        expect(ps.hall).toEqual([]);
+        expect(ps.transition?.game).toBe(game + 1);
+        check(`game ${game + 1} start`);
+      }
+    }
+    expect(hiddenForfeits).toBeGreaterThan(0);
+    expect(shownForfeits).toBeGreaterThan(0);
+    expect(checks).toBeGreaterThan(100);
+    // storage fallback copy never carries the new overlays either
+    const stored = withoutTransient(buildPublicState(h.g, h.engine, { reveal: null, showCard: null, rulesOpen: false, forfeit: { seq: 1, cardNo: 1, roundName: '' }, transition: { seq: 1, game: 1, planned: 1, message: '' } }));
+    expect(stored.forfeit).toBeNull();
+    expect(stored.transition).toBeNull();
+  });
+});
+
+function x_reveal(h: { g: GameRecord; act: (a: GameAction) => GameRecord }) {
+  const byRound = new Map<number, number[]>();
+  for (const w of h.g.winners.filter((x) => !x.revealed)) byRound.set(w.round, [...(byRound.get(w.round) ?? []), w.cardNo]);
+  for (const [round, cardNos] of byRound) h.act({ type: 'REVEAL', round, cardNos });
+}

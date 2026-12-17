@@ -3,8 +3,13 @@ import { migrateGame, SCHEMA_VERSION, type GameRecord } from './game';
 import { CELL_ENCODING, cellsFromBase64, cellsToBase64, type CardSnapshot, type GeneratorVersion } from './frozen';
 
 export const BACKUP_FORMAT = 'newyear-bingo-backup';
-/** 1 = game record only (cards rebuilt from the seed); 2 = adds the frozen card snapshot + set code */
-export const BACKUP_VERSION = 2;
+/**
+ * 1 = game record only (cards rebuilt from the seed)
+ * 2 = adds the frozen card snapshot + set code
+ * 3 = same layout as 2; the game record may also carry a whole series (archived games), forfeits,
+ *     exclusions and draw batches. v1/v2 files have none of these and import as single games.
+ */
+export const BACKUP_VERSION = 3;
 
 export type BackupCards = {
   encoding: typeof CELL_ENCODING;
@@ -50,7 +55,7 @@ export function createBackupV2(g: GameRecord, snap: CardSnapshot, images: Record
   if (!g.frozen) throw new Error('game is not frozen');
   return {
     format: BACKUP_FORMAT,
-    version: 2,
+    version: BACKUP_VERSION,
     schemaVersion: SCHEMA_VERSION,
     exportedAt: now,
     game: g,
@@ -86,6 +91,7 @@ export function parseBackup(text: string): ParsedBackup {
   if (version > BACKUP_VERSION) throw new Error('ไฟล์สำรองนี้มาจากแอปรุ่นใหม่กว่า กรุณาอัปเดตแอปก่อน');
   const rawCfg = (b.game as GameRecord).config as unknown as Record<string, unknown>;
   const missingConfigKeys = ['eventLogo', 'columns', 'items'].filter((k) => !(k in rawCfg));
+  checkStatuses(b.game as GameRecord);
   let snapshot: CardSnapshot | null = null;
   if (version >= 2) {
     const c = b.cards;
@@ -114,6 +120,24 @@ export function parseBackup(text: string): ParsedBackup {
     snapshot,
     missingConfigKeys,
   };
+}
+
+const isArr = (v: unknown) => v === undefined || v === null || Array.isArray(v);
+
+/** v3 fields: shape check only (they are not part of the set code) */
+function checkStatuses(g: GameRecord) {
+  const bad = () => {
+    throw new Error('ข้อมูลผู้ชนะ / ใบที่ตัดออกในไฟล์สำรองเสียหาย');
+  };
+  if (!isArr(g.forfeits) || !isArr(g.exclusions) || !isArr(g.drawBatches)) bad();
+  if (g.drawBatches && g.drawBatches.length !== (g.draws ?? []).length) bad();
+  for (const e of g.exclusions ?? []) if (!Number.isInteger(e?.cardNo)) bad();
+  for (const f of g.forfeits ?? []) if (!Number.isInteger(f?.cardNo) || !Number.isInteger(f?.round)) bad();
+  const s = g.series;
+  if (s) {
+    if (!Array.isArray(s.games) || !Number.isInteger(s.index) || s.index !== s.games.length || !(s.planned >= 1)) bad();
+    for (const a of s.games) if (!Array.isArray(a?.draws) || !Array.isArray(a?.winners) || !Array.isArray(a?.rounds) || !isArr(a?.forfeits)) bad();
+  }
 }
 
 export function backupFileName(g: GameRecord): string {

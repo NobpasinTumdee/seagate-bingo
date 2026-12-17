@@ -100,7 +100,12 @@ export class Engine {
     return winners.filter((w) => w.round === round).length >= want;
   }
 
-  evaluate(draws: number[], round: number, winners: Winner[]): EvalResult {
+  /**
+   * `blocked`: cards that cannot win in this game at all (excluded, won/forfeited in an earlier game of
+   * the series, forfeited in this game). They never become winners and are not counted as near-misses.
+   * Empty / omitted = exactly the original behaviour.
+   */
+  evaluate(draws: number[], round: number, winners: Winner[], blocked?: ReadonlySet<number>): EvalResult {
     const res: EvalResult = { newWinners: [], oneAway: 0, twoAway: 0 };
     if (round < 0 || round >= this.cfg.rounds.length) return res;
     const pattern = this.roundPattern(round);
@@ -110,7 +115,7 @@ export class Engine {
     const complete = this.isRoundComplete(round, winners);
     for (let i = 0; i < this.cards.length; i++) {
       const no = this.cards[i].no;
-      if (excl.has(no)) continue;
+      if (excl.has(no) || blocked?.has(no)) continue;
       const miss = missingCount(lo[i], hi[i], pattern);
       if (miss === 0) {
         if (!complete) res.newWinners.push(no);

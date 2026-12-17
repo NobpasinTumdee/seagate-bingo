@@ -1,5 +1,6 @@
 // Game store: pure reducer (core/game) + localStorage persistence + React hook.
 import { useSyncExternalStore } from 'react';
+import { eligibleCount } from '../core/eligibility';
 import { gameReducer, migrateGame, newGame, type GameAction, type GameRecord } from '../core/game';
 import { newId } from '../core/rng';
 import { deleteSnapshot } from './snapshotDb';
@@ -22,6 +23,13 @@ export type GameMeta = {
   verified?: boolean;
   backupPending?: boolean;
   draws?: number;
+  /** series rooms: current game (1-based) / planned */
+  seriesGame?: number;
+  seriesPlanned?: number;
+  /** winners so far (all games of a series) */
+  winnersSoFar?: number;
+  /** cards that can still win in the current game */
+  eligible?: number;
 };
 
 function metaOf(g: GameRecord): GameMeta {
@@ -38,6 +46,9 @@ function metaOf(g: GameRecord): GameMeta {
     verified: g.frozen?.verified,
     backupPending: g.frozen?.backupPending,
     draws: g.draws.length,
+    ...(g.series ? { seriesGame: g.series.index + 1, seriesPlanned: g.series.planned } : {}),
+    winnersSoFar: g.winners.length + (g.series?.games ?? []).reduce((n, a) => n + a.winners.length, 0),
+    ...(g.seed ? { eligible: eligibleCount(g).eligible } : {}),
   };
 }
 

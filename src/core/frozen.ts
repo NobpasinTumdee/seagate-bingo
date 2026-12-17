@@ -145,7 +145,8 @@ export function mapConfigImages(cfg: GameConfig, map: (ref: string) => string): 
 }
 
 // ---------- set code ----------
-function canonical(v: unknown): string {
+/** Canonical JSON (sorted keys) used for hashing */
+export function canonical(v: unknown): string {
   if (v === null || typeof v !== 'object') return JSON.stringify(v ?? null);
   if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
   const o = v as Record<string, unknown>;

@@ -72,3 +72,58 @@ export type Winner = {
 };
 
 export type LogEntry = { t: number; type: string; detail: string };
+
+/** A winner who gave up the prize (moved out of `winners`, so it never counts toward a quota) */
+export type Forfeit = {
+  round: number;
+  cardNo: number;
+  /** draw count when the card won (copied from its Winner entry) */
+  atDraw: number;
+  /** when the card won */
+  time: number;
+  wasRevealed: boolean;
+  reason: string;
+  /** show "ใบ #xxxx สละสิทธิ์" on the TV / keep it in the winners hall with a tag */
+  shownOnScreen: boolean;
+  /** 'series' = also ineligible in later games of the series */
+  scope: 'game' | 'series';
+  forfeitedAt: number;
+  /** draws.length when forfeited: "undo forfeit" is allowed until the next draw */
+  atDrawCount: number;
+  /** winners added because this forfeit freed a slot (removed again by "undo forfeit") */
+  replacements: number[];
+};
+
+/** A card removed from play for this card set (never touches the frozen snapshot or set code) */
+export type Exclusion = {
+  cardNo: number;
+  source: 'import' | 'manual' | 'carryover';
+  reason: string;
+  time: number;
+};
+
+/** A finished game of a series (kept read-only) */
+export type ArchivedGame = {
+  /** 1-based game number */
+  no: number;
+  rounds: Round[];
+  draws: number[];
+  drawBatches?: number[];
+  winners: Winner[];
+  forfeits: Forfeit[];
+  currentRound: number;
+  finishedBy?: 'quota' | 'host';
+  endedAt: number;
+  /** planned game count before this game was archived (restored by "undo next game") */
+  planned?: number;
+};
+
+export type SeriesState = {
+  /** planned number of games (not a hard limit: "เพิ่มเกม" extends it) */
+  planned: number;
+  /** 0-based index of the current game */
+  index: number;
+  /** message for the transition screen between games */
+  message: string;
+  games: ArchivedGame[];
+};

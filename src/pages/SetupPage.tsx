@@ -10,6 +10,7 @@ import type { CardSize, GameConfig, Round, SymbolItem, SymbolMode, SymbolSet } f
 import { CardView } from '../components/CardView';
 import { SetCodeLine } from '../components/SetCode';
 import { Estimator } from '../components/Estimator';
+import { RoomMode } from '../components/series/RoomMode';
 import { SymbolSetEditor } from '../components/SymbolSetEditor';
 import { SymbolView } from '../components/SymbolView';
 import { Modal, NoGame, PatternGrid, TopNav, useConfirm } from '../components/ui';
@@ -207,6 +208,7 @@ export default function SetupPage() {
         </div>
         {locked && <div className="notice warn">🔒 {t.setup.locked}</div>}
         {locked && <SetCodeLine game={game} error={cards.error} />}
+        <RoomMode game={game} />
 
         <div className="setup-grid">
           <fieldset disabled={locked} className="setup-col">

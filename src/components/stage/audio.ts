@@ -108,6 +108,47 @@ export function spinTicks(ms: number) {
   }
 }
 
+/**
+ * Hard drive: spin-up whine (rises over `spinUpMs`, hums until `totalMs`) and a soft click at each seek.
+ * Times in ms from now.
+ */
+export function hddSounds(spinUpMs: number, seekMs: number[], totalMs: number) {
+  const c = ac();
+  if (!c) return;
+  const t = c.currentTime + 0.02;
+  const end = t + totalMs / 1000;
+  const o = c.createOscillator();
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(70, t);
+  o.frequency.exponentialRampToValueAtTime(820, t + Math.max(0.2, spinUpMs / 1000));
+  const lp = c.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = 1600;
+  const g = c.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.035, t + Math.max(0.2, spinUpMs / 1000));
+  g.gain.setValueAtTime(0.035, Math.max(t + 0.25, end - 0.3));
+  g.gain.exponentialRampToValueAtTime(0.0001, end);
+  o.connect(lp).connect(g).connect(master!);
+  o.start(t);
+  o.stop(end + 0.05);
+  for (const ms of seekMs) {
+    const at = t + ms / 1000;
+    const src = c.createBufferSource();
+    src.buffer = noise(c);
+    const hp = c.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 2400;
+    const cg = c.createGain();
+    cg.gain.setValueAtTime(0, at);
+    cg.gain.linearRampToValueAtTime(0.09, at + 0.002);
+    cg.gain.exponentialRampToValueAtTime(0.0005, at + 0.03);
+    src.connect(hp).connect(cg).connect(master!);
+    src.start(at);
+    src.stop(at + 0.05);
+  }
+}
+
 export function ding() {
   const c = ac();
   if (!c) return;
@@ -226,11 +267,11 @@ export function hasThaiVoice(): boolean {
 }
 
 /** Speak Thai text if a Thai voice exists; silently does nothing otherwise. */
-export function speak(text: string, vol = 1) {
+export function speak(text: string, vol = 1, interrupt = true) {
   try {
     const v = findVoice();
     if (!v || !text) return;
-    speechSynthesis.cancel();
+    if (interrupt) speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.voice = v;
     u.lang = v.lang;

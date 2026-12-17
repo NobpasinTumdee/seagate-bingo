@@ -2,14 +2,17 @@ import confetti from 'canvas-confetti';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatCardNo } from '../../core/cards';
 import { t } from '../../i18n/th';
-import { animTiming, prefersReducedMotion, revealTiming, type PublicState, type RevealPayload } from '../../state/publicState';
+import { lastBatch, type DrawAnimStyle } from '../../core/game';
+import { animTiming, prefersReducedMotion, revealTiming, type ForfeitPayload, type PublicState, type RevealPayload, type TransitionPayload } from '../../state/publicState';
 import { Ball, BallFace } from '../Ball';
 import { CardView } from '../CardView';
 import { SymbolView } from '../SymbolView';
 import { PatternGrid } from '../ui';
 import { getTheme } from '../../themes';
-import { ding, drumRoll, fanfare, chime, setAudio, speak, spinTicks, whoosh } from './audio';
+import { ding, drumRoll, fanfare, chime, hddSounds, setAudio, speak, spinTicks, whoosh } from './audio';
 import { boardLayout } from './boardLayout';
+import { batchGrid, hddPlan, planDraw, runTimeline, timeline, type DrawTimingT } from './drawSequence';
+import { HddDrive } from './HddDrive';
 
 export const STAGE_W = 1920;
 export const STAGE_H = 1080;
@@ -17,6 +20,8 @@ const BALL_SIZE = 470;
 const BALL_CX = 350;
 const BALL_CY = 178 + BALL_SIZE / 2;
 const BOARD = { x: 700, y: 178, w: 1180, h: 690 };
+/** latest-ball area (hero ball / batch grid / hard drive) */
+const AREA = { x: 40, y: 168, w: 620, h: 490 };
 
 /** Fixed 1920×1080 stage scaled to fit the viewport with letterboxing */
 export function ScaledStage({ children }: { children: ReactNode }) {
@@ -34,10 +39,6 @@ export function ScaledStage({ children }: { children: ReactNode }) {
       </div>
     </div>
   );
-}
-
-function sameArr(a: number[], b: number[]) {
-  return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
 function Decor({ kind }: { kind: string }) {
@@ -120,81 +121,99 @@ function SlotSpinner({ ps, duration }: { ps: PublicState; duration: number }) {
   return <BallFace cfg={ps.sym} value={v} />;
 }
 
-type Anim = { phase: 'spin' | 'stop' | 'fly'; value: number };
+type Anim = {
+  phase: 'spin' | 'stop' | 'fly';
+  /** the ball being shown (last revealed one) */
+  value: number;
+  /** every ball of this batch, in draw order */
+  values: number[];
+  /** how many of `values` are already revealed */
+  revealed: number;
+  style: DrawAnimStyle;
+  reduced: boolean;
+  timing: DrawTimingT;
+};
 
 function useStageAnimation(ps: PublicState | null) {
   const [shown, setShown] = useState<number[]>([]);
   const [latest, setLatest] = useState<number | null>(null);
+  const [latestBatch, setLatestBatch] = useState<number[]>([]);
   const [anim, setAnim] = useState<Anim | null>(null);
   const [oneAway, setOneAway] = useState(0);
   const [hype, setHype] = useState(0);
   const known = useRef<number[] | null>(null);
-  const timers = useRef<number[]>([]);
+  const cancel = useRef<(() => void) | null>(null);
   const clear = () => {
-    timers.current.forEach(clearTimeout);
-    timers.current = [];
+    cancel.current?.();
+    cancel.current = null;
   };
 
   useEffect(() => {
     if (!ps) return;
-    const prev = known.current;
-    const draws = ps.draws;
-    if (prev && sameArr(prev, draws)) {
+    const reduced = prefersReducedMotion();
+    // the draws are already committed: this only decides how to present them (a reload never replays)
+    const plan = planDraw(known.current, ps, reduced);
+    if (plan.kind === 'same') {
       if (!anim) setOneAway(ps.oneAway);
       return;
     }
+    const draws = ps.draws;
     known.current = draws;
-    const extendsByOne = prev && draws.length === prev.length + 1 && sameArr(prev, draws.slice(0, -1));
     clear();
-    if (!extendsByOne) {
+    if (plan.kind === 'jump') {
       setAnim(null);
       setShown(draws);
       setLatest(draws.length ? draws[draws.length - 1] : null);
+      setLatestBatch(lastBatch({ draws, drawBatches: ps.batchIds }));
       setOneAway(ps.oneAway);
       return;
     }
-    const value = draws[draws.length - 1];
-    const reduced = prefersReducedMotion();
-    const tm = animTiming(ps.settings.speed, reduced);
+    const { values, timing: tm, style } = plan;
+    const k = values.length;
     const prevOne = oneAway;
     const nextOne = ps.oneAway;
-    const speech = ps.lastSpeech;
+    const speeches = k === 1 ? [ps.lastSpeech] : ps.batchSpeech ?? [];
     const voice = ps.settings.voice;
     const vol = ps.settings.volume;
-    setShown(prev!);
-    setAnim({ phase: 'spin', value });
+    setShown(plan.before);
+    setAnim({ phase: 'spin', value: values[0], values, revealed: 0, style, reduced, timing: tm });
     if (!reduced) {
-      drumRoll(tm.spin);
-      spinTicks(tm.spin);
+      const read = tm.reveals[k - 1];
+      if (style === 'classic') {
+        drumRoll(read);
+        spinTicks(read);
+      } else {
+        const hp = hddPlan(tm, values);
+        hddSounds(hp.spinUp, hp.seeks.map((x) => x.at), read);
+      }
     }
-    timers.current.push(
-      window.setTimeout(() => {
-        setLatest(value);
-        setAnim({ phase: 'stop', value });
+    cancel.current = runTimeline(timeline(tm), (e) => {
+      if (e.type === 'reveal') {
+        const value = values[e.i];
+        if (k === 1) setLatest(value);
+        setAnim((a) => a && { ...a, phase: e.i === k - 1 ? 'stop' : 'spin', value, revealed: e.i + 1 });
         ding();
-        if (voice) speak(speech, vol);
-      }, tm.spin),
-      window.setTimeout(() => {
-        if (tm.fly) {
-          setAnim({ phase: 'fly', value });
-          whoosh();
-        }
-      }, tm.spin + tm.settle),
-      window.setTimeout(() => {
+        if (voice) speak(speeches[e.i] ?? '', vol, e.i === 0);
+      } else if (e.type === 'fly') {
+        setAnim((a) => a && { ...a, phase: 'fly' });
+        whoosh();
+      } else {
         setAnim(null);
         setShown(draws);
+        setLatest(values[k - 1]);
+        setLatestBatch(values);
         setOneAway(nextOne);
         if (nextOne - prevOne >= Math.max(3, prevOne * 0.5) && nextOne >= 3) {
           setHype(Date.now());
           chime();
         }
-      }, tm.spin + tm.settle + tm.fly),
-    );
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ps?.draws, ps?.oneAway]);
 
   useEffect(() => clear, []);
-  return { shown, latest, anim, oneAway, hype };
+  return { shown, latest, latestBatch, anim, oneAway, hype };
 }
 
 function Digit({ final, stopAt, start }: { final: string; stopAt: number; start: number }) {
@@ -288,8 +307,50 @@ function RevealOverlay({ reveal, ps }: { reveal: RevealPayload; ps: PublicState 
   );
 }
 
+type RecentBall = { v: number; i: number };
+/** recent balls (newest first) grouped by batch; without batch ids every ball is its own group */
+function recentGroups(recent: number[], ids: number[] | null, n: number): RecentBall[][] {
+  const out: RecentBall[][] = [];
+  recent.forEach((v, i) => {
+    const id = ids ? ids[n - 1 - i] : -1 - i;
+    const prevId = i > 0 ? (ids ? ids[n - i] : -i) : null;
+    if (i > 0 && id === prevId) out[out.length - 1].push({ v, i });
+    else out.push([{ v, i }]);
+  });
+  return out;
+}
+
+function ForfeitOverlay({ f }: { f: ForfeitPayload }) {
+  const [on, setOn] = useState(true);
+  useEffect(() => {
+    const tm = window.setTimeout(() => setOn(false), 4800);
+    return () => clearTimeout(tm);
+  }, []);
+  if (!on) return null;
+  return (
+    <div className="forfeit-overlay">
+      <div className="forfeit-box">
+        <div className="forfeit-round">{f.roundName}</div>
+        <div className="forfeit-text">
+          {t.display.card} <b>{formatCardNo(f.cardNo)}</b> {t.display.forfeitTag}
+        </div>
+        <div className="forfeit-sub">{t.display.forfeitSub}</div>
+      </div>
+    </div>
+  );
+}
+
+function TransitionOverlay({ tr }: { tr: TransitionPayload }) {
+  return (
+    <div className="overlay transition-overlay">
+      <div className="transition-game title-grad">{t.display.seriesGame(tr.game, tr.planned)}</div>
+      {tr.message && <div className="transition-msg">{tr.message}</div>}
+    </div>
+  );
+}
+
 export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicState | null; waiting?: boolean; interactive?: boolean }) {
-  const { shown, latest, anim, oneAway, hype } = useStageAnimation(ps);
+  const { shown, latest, latestBatch, anim, oneAway, hype } = useStageAnimation(ps);
   const [rulesLocal, setRulesLocal] = useState<boolean | null>(null);
   const [hypeOn, setHypeOn] = useState(false);
   const [flyGo, setFlyGo] = useState(false);
@@ -340,8 +401,19 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
   const recent = shown.slice(-8).reverse();
   const heat = Math.min(1, oneAway / 20);
   const rulesOpen = rulesLocal ?? ps.rulesOpen;
-  const flyTarget = anim?.phase === 'fly' ? layout.cells.get(anim.value) : undefined;
+  const k = anim ? anim.values.length : 1;
+  const single = !anim || k === 1;
+  const flyTarget = anim?.phase === 'fly' && single ? layout.cells.get(anim.value) : undefined;
   const ballNo = anim ? ps.draws.length : shown.length;
+  const kShown = anim ? k : latestBatch.length;
+  const ballNoText = kShown > 1 ? `${t.common.draw} ${ballNo - kShown + 1}–${ballNo}` : ballNo > 0 ? `${t.common.draw} ${ballNo}` : ' ';
+  // which balls fill the latest area: one hero ball (as before) or a grid of the whole batch
+  const gridValues = anim ? (k > 1 && anim.phase !== 'spin' ? anim.values : null) : latestBatch.length > 1 ? latestBatch : null;
+  const grid = gridValues ? batchGrid(gridValues.length, AREA.w, AREA.h) : null;
+  const drive = !!anim && anim.style === 'hdd' && !anim.reduced && anim.phase === 'spin';
+  const fadeIn = !!anim && anim.style === 'hdd' && anim.reduced;
+  const tray = anim && k > 1 && anim.phase === 'spin' ? anim.values.slice(0, anim.revealed) : null;
+  const recentIds = ps.batchIds ? ps.batchIds.slice(0, shown.length) : null;
 
   return (
     <ScaledStage>
@@ -353,7 +425,12 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
           {ps.eventLogo && <SymbolView item={{ id: 'logo', label: '', image: ps.eventLogo }} className="st-logo" badge={false} />}
           <div>
             <div className="st-event-name title-grad">{ps.eventName}</div>
-            {ps.eventDate && <div className="st-event-date">{ps.eventDate}</div>}
+            {(ps.eventDate || ps.series) && (
+              <div className="st-event-date">
+                {ps.series && <span className="st-series">{t.display.seriesGame(ps.series.game, ps.series.planned)}</span>}
+                {ps.eventDate}
+              </div>
+            )}
           </div>
         </div>
         {round && (
@@ -370,24 +447,61 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
         )}
       </header>
 
-      {/* latest ball */}
-      <div className={`st-latest ${anim?.phase === 'spin' ? 'spinning' : ''} ${anim?.phase === 'stop' ? 'stopped' : ''}`} style={{ left: BALL_CX - BALL_SIZE / 2, top: BALL_CY - BALL_SIZE / 2, width: BALL_SIZE, height: BALL_SIZE }}>
-        <span className="ball ball-hero" style={{ width: BALL_SIZE, height: BALL_SIZE, fontSize: BALL_SIZE / 100 + 'px' }}>
-          <span className="ball-shell" />
-          <span className="ball-hub">
-            {anim?.phase === 'spin' ? (
-              <SlotSpinner ps={ps} duration={animTiming(ps.settings.speed, prefersReducedMotion()).spin} />
-            ) : latest !== null ? (
-              <BallFace cfg={ps.sym} value={latest} />
-            ) : (
-              <span className="ball-wait">{t.display.waitingFirst}</span>
-            )}
+      {/* latest ball(s) */}
+      {drive && anim && (
+        <div className="st-drive" style={{ left: AREA.x, top: AREA.y, width: AREA.w, height: AREA.h }}>
+          <HddDrive values={anim.values} revealed={anim.revealed} timing={anim.timing} sym={ps.sym} logo={ps.eventLogo} gold={ps.themeId === 'blackGold'} />
+        </div>
+      )}
+      {!drive && grid && gridValues && (
+        <div className={`st-batch ${anim?.phase === 'stop' ? 'stopped' : ''}`} style={{ left: AREA.x, top: AREA.y, width: AREA.w, height: AREA.h }}>
+          {gridValues.map((v, i) => {
+            const target = anim?.phase === 'fly' ? layout.cells.get(v) : undefined;
+            const p = grid.pos[i];
+            return (
+              <span
+                key={v}
+                className={`st-batch-ball ${target ? 'flying' : ''}`}
+                style={{
+                  left: p.x - grid.size / 2,
+                  top: p.y - grid.size / 2,
+                  transform: target ? `translate(${target.x - (AREA.x + p.x)}px, ${target.y - (AREA.y + p.y)}px) scale(${(target.s * 0.86) / grid.size})` : 'none',
+                }}
+              >
+                <Ball cfg={ps.sym} value={v} size={grid.size} />
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {!drive && !grid && (
+        <div className={`st-latest ${anim?.phase === 'spin' && !fadeIn ? 'spinning' : ''} ${anim?.phase === 'stop' ? 'stopped' : ''} ${fadeIn ? 'fade-in-' + anim!.phase : ''}`} style={{ left: BALL_CX - BALL_SIZE / 2, top: BALL_CY - BALL_SIZE / 2, width: BALL_SIZE, height: BALL_SIZE }}>
+          <span className="ball ball-hero" style={{ width: BALL_SIZE, height: BALL_SIZE, fontSize: BALL_SIZE / 100 + 'px' }}>
+            <span className="ball-shell" />
+            <span className="ball-hub">
+              {anim?.phase === 'spin' && !fadeIn ? (
+                <SlotSpinner ps={ps} duration={animTiming(ps.settings.speed, prefersReducedMotion()).spin} />
+              ) : anim?.phase === 'spin' && fadeIn ? (
+                <span className="ball-wait">…</span>
+              ) : (anim ? anim.value : latest) !== null ? (
+                <BallFace cfg={ps.sym} value={(anim ? anim.value : latest)!} />
+              ) : (
+                <span className="ball-wait">{t.display.waitingFirst}</span>
+              )}
+            </span>
+            <span className="ball-gloss" />
           </span>
-          <span className="ball-gloss" />
-        </span>
-        {anim?.phase === 'stop' && <span className="flash" />}
-      </div>
-      <div className="st-ballno">{ballNo > 0 ? `${t.common.draw} ${ballNo}` : ' '}</div>
+          {anim?.phase === 'stop' && <span className="flash" />}
+        </div>
+      )}
+      {tray ? (
+        <div className="st-tray">
+          {tray.map((v) => <Ball key={v} cfg={ps.sym} value={v} size={54} className="tray-in" />)}
+          {Array.from({ length: k - tray.length }, (_, i) => <span key={'e' + i} className="tray-slot" />)}
+        </div>
+      ) : (
+        <div className="st-ballno">{ballNoText}</div>
+      )}
       <div className="st-count">{t.display.drawn(shown.length, total)}</div>
 
       {/* flying ball */}
@@ -404,11 +518,17 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
         </span>
       )}
 
-      {/* recent strip */}
+      {/* recent strip (balls of one batch are grouped) */}
       <div className="st-recent">
-        {recent.map((v, i) => (
-          <Ball key={v + '-' + i} cfg={ps.sym} value={v} size={i === 0 ? 88 : 70} className={i === 0 ? 'recent-first' : ''} />
-        ))}
+        {recentGroups(recent, recentIds, shown.length).map((grp, gi) =>
+          grp.length === 1 ? (
+            <Ball key={grp[0].v + '-' + grp[0].i} cfg={ps.sym} value={grp[0].v} size={grp[0].i === 0 ? 88 : 70} className={grp[0].i === 0 ? 'recent-first' : ''} />
+          ) : (
+            <span key={'g' + gi} className={`st-recent-group ${grp[0].i === 0 ? 'first' : ''}`}>
+              {grp.map(({ v, i }) => <Ball key={v + '-' + i} cfg={ps.sym} value={v} size={i === 0 ? 70 : 58} className={i === 0 ? 'recent-first' : ''} />)}
+            </span>
+          ),
+        )}
       </div>
 
       {/* master board */}
@@ -446,7 +566,10 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
             <div key={h.round} className="st-hall-row">
               <span className="st-hall-round">{h.roundName}</span>
               <span className="st-hall-prize">{h.prize}</span>
-              <span className="st-hall-cards">{h.cards.map((c) => <b key={c}>{formatCardNo(c)}</b>)}</span>
+              <span className="st-hall-cards">
+                {h.cards.map((c) => <b key={c}>{formatCardNo(c)}</b>)}
+                {h.forfeited?.map((c) => <b key={'f' + c} className="ff">{formatCardNo(c)} <small>{t.display.forfeitTag}</small></b>)}
+              </span>
             </div>
           ))}
         </div>
@@ -463,7 +586,9 @@ export function Stage({ ps, waiting = false, interactive = true }: { ps: PublicS
           <div className="paused-text title-grad">{t.display.paused}</div>
         </div>
       )}
-      {ps.finished && !ps.reveal && <div className="finished-banner title-grad">{t.display.gameOver}</div>}
+      {ps.finished && !ps.reveal && !ps.transition && <div className="finished-banner title-grad">{ps.series ? t.display.gameOverSeries(ps.series.game, ps.series.planned) : t.display.gameOver}</div>}
+      {ps.forfeit && !ps.reveal && <ForfeitOverlay key={ps.forfeit.seq} f={ps.forfeit} />}
+      {ps.transition && !ps.reveal && <TransitionOverlay tr={ps.transition} />}
       {ps.showCard && !ps.reveal && (
         <div className="overlay showcard-overlay">
           <div className={`showcard-status ${ps.showCard.ok ? 'ok' : ''}`}>{ps.showCard.status}</div>
